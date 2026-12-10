@@ -1952,9 +1952,12 @@ def handle_flowlog_toggle_command(args, aws_fetcher, stdout=True):
 
 def handle_console_command(args, aws_fetcher, connapp, stdout=True):
     import json as _json
+    import shutil as _shutil
     current_time = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     
     is_headless = getattr(connapp, 'is_mock', False) if connapp else True
+    tmp_key_dir = None
+    handed_off_to_headless = False
     
     if stdout and not is_headless:
         print(f"{current_time}")
@@ -1963,16 +1966,24 @@ def handle_console_command(args, aws_fetcher, connapp, stdout=True):
         instance_info = aws_fetcher.get_instance_information(args.identifier)
         instance_id = instance_info['id']
 
-        # Prefer ~/.ssh/id_rsa if it exists
-        default_key_path = os.path.expanduser("~/.ssh/id_rsa")
-        if os.path.exists(default_key_path) and os.path.exists(default_key_path + ".pub"):
-            key_path = default_key_path
-            pub_key_path = default_key_path + ".pub"
-        else:
-            # Fallback: generate temporary key
-            key_path = tempfile.NamedTemporaryFile(delete=False).name
+        # Prefer Ed25519 SSH keys (Dish-scoped first), falling back to id_rsa or an ephemeral Ed25519 key
+        key_path = None
+        key_spec = None
+        pub_key_path = None
+        for candidate in ("~/.ssh/id_ed25519_dish", "~/.ssh/id_ed25519", "~/.ssh/id_rsa"):
+            expanded = os.path.expanduser(candidate)
+            if os.path.exists(expanded) and os.path.exists(expanded + ".pub"):
+                key_path = expanded
+                key_spec = candidate
+                pub_key_path = expanded + ".pub"
+                break
+
+        if key_path is None:
+            tmp_key_dir = tempfile.mkdtemp(prefix="awspy-console-")
+            key_path = os.path.join(tmp_key_dir, "id_ed25519")
+            key_spec = key_path
             pub_key_path = key_path + ".pub"
-            subprocess.run(["ssh-keygen", "-t", "rsa", "-b", "2048", "-f", key_path, "-N", ""], check=True)
+            subprocess.run(["ssh-keygen", "-t", "ed25519", "-q", "-f", key_path, "-N", ""], check=True)
             if stdout and not is_headless:
                 print(f"Generated temporary key at {key_path}")
 
@@ -2007,11 +2018,10 @@ def handle_console_command(args, aws_fetcher, connapp, stdout=True):
                 "user": ssh_user,
                 "name": f"console-{instance_id}@aws",
                 "base_node": "console@aws",
+                "options": f"-i {key_spec}",
             }
-            # If no base node exists on the server, include key as fallback
-            if key_path != default_key_path:
-                interact_params["options"] = f"-i {key_path}"
             print(_json.dumps({"__interact__": interact_params}))
+            handed_off_to_headless = True
             return
             
         if stdout:
@@ -2022,12 +2032,15 @@ def handle_console_command(args, aws_fetcher, connapp, stdout=True):
                 device = connapp.config.getitem(node[0])
                 device['host'] = ssh_host
                 device['user'] = ssh_user
+                existing_opts = (device.get('options') or '').strip()
+                if not any(tok.startswith("-i") for tok in existing_opts.split()):
+                    device['options'] = f"{existing_opts} -i {key_spec}".strip()
                 instance = connapp.node(f"console-{instance_id}@aws", **device, config=connapp.config)
                 instance.interact()
             else:
-                subprocess.run(["ssh", "-i", key_path, f"{ssh_user}@{ssh_host}"])
+                subprocess.run(["ssh", "-i", key_path, "-o", "IdentitiesOnly=yes", f"{ssh_user}@{ssh_host}"])
         else:
-            subprocess.run(["ssh", "-i", key_path, f"{ssh_user}@{ssh_host}"])
+            subprocess.run(["ssh", "-i", key_path, "-o", "IdentitiesOnly=yes", f"{ssh_user}@{ssh_host}"])
 
     except Exception as e:
         if is_headless:
@@ -2037,6 +2050,9 @@ def handle_console_command(args, aws_fetcher, connapp, stdout=True):
             sys.exit(1)
         else:
             return str(e)
+    finally:
+        if tmp_key_dir and not handed_off_to_headless:
+            _shutil.rmtree(tmp_key_dir, ignore_errors=True)
 
 
 
